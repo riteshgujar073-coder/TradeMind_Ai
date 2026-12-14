@@ -1,0 +1,452 @@
+"""
+OpenAI-Powered AI Intelligence Engine for TradeMind AI.
+Handles natural-language technical explanations, signal commentary, news impact synthesis,
+trading journal mistake analysis, and the grounded AI Trading Assistant.
+Always grounds responses in actual fetched data and never fabricates prices or guarantees profits.
+"""
+
+from __future__ import annotations
+
+import re
+from typing import Any
+
+from config import INDIAN_INDICES, INDIAN_STOCKS_UNIVERSE, get_openai_api_key, get_openai_model, is_placeholder_key
+from market_data import (
+    get_indices_overview,
+    get_market_movers,
+    get_market_status,
+    get_stock_history,
+    get_stock_quote_and_info,
+    search_stocks,
+)
+from portfolio import evaluate_portfolio
+from signal_generator import TradeSignal, generate_signal
+from stock_screener import fetch_screener_universe, filter_screener_df
+from technical_analysis import TechnicalSummary, analyze_technicals
+
+try:
+    from openai import OpenAI
+    OPENAI_SDK_AVAILABLE = True
+except ImportError:
+    OpenAI = None  # type: ignore
+    OPENAI_SDK_AVAILABLE = False
+
+
+SYSTEM_GUARDRAILS = (
+    "You are TradeMind AI, an expert Indian stock market analyst (NSE/BSE). "
+    "STRICT RULES: "
+    "1. Use ONLY the factual market numbers, indicators, and dates provided in the context. NEVER invent prices, percentages, or news. "
+    "2. If data is labeled DELAYED or DEMO SAMPLE DATA, explicitly respect that label and never call it live real-time data. "
+    "3. Explain technical indicators in clear, accessible language. "
+    "4. Never guarantee profits or promise investment returns; frame insights as educational analysis."
+)
+
+
+def _call_openai(
+    messages: list[dict[str, str]],
+    api_key_override: str | None = None,
+    model_override: str | None = None,
+    temperature: float = 0.3,
+) -> tuple[str | None, str | None]:
+    """Execute an OpenAI chat completion safely. Returns (content, error_reason)."""
+    key = (api_key_override or get_openai_api_key()).strip()
+    if is_placeholder_key(key):
+        return None, "OPENAI_API_KEY is not configured."
+    if not OPENAI_SDK_AVAILABLE or OpenAI is None:
+        return None, "openai Python package is not installed."
+
+    model = (model_override or get_openai_model()).strip()
+    try:
+        client = OpenAI(api_key=key)
+        resp = client.chat.completions.create(
+            model=model,
+            messages=messages,
+            temperature=temperature,
+            max_tokens=900,
+        )
+        content = resp.choices[0].message.content or ""
+        return content.strip(), None
+    except Exception as exc:
+        return None, f"OpenAI API error: {exc}"
+
+
+# ---------------------------------------------------------------------------
+# 1. Technical & Signal AI Explanation
+# ---------------------------------------------------------------------------
+
+def explain_signal_with_ai(
+    quote: dict[str, Any],
+    tech: TechnicalSummary,
+    signal: TradeSignal,
+    api_key_override: str | None = None,
+) -> dict[str, Any]:
+    """
+    Use OpenAI to explain the rule-based signal and multi-indicator technicals in plain language.
+    Falls back cleanly to a structured deterministic explanation if OpenAI is unavailable.
+    """
+    context = (
+        f"Stock: {signal.company_name} ({signal.symbol})\n"
+        f"Latest Price: ₹{signal.current_price} (Data Timestamp: {quote.get('data_timestamp')}, Source: {quote.get('source')})\n"
+        f"Rule-Based Signal: {signal.signal} | Confidence: {signal.confidence_score}/100 | Timeframe: {signal.timeframe}\n"
+        f"Entry Zone: {signal.entry_zone} | Stop Loss: ₹{signal.stop_loss} | Target 1: ₹{signal.target_1} | Target 2: ₹{signal.target_2} | R:R = 1:{signal.risk_reward_ratio}\n"
+        f"Technical Summary: Trend={tech.trend}, Momentum={tech.momentum}, RSI={tech.rsi_value} ({tech.rsi_condition}), "
+        f"MACD={tech.macd_signal}, EMA Alignment={tech.ema_alignment}, Bollinger={tech.bollinger_state}, "
+        f"VWAP={tech.vwap_state}, Volume={tech.volume_state}, Breakout={tech.breakout_status}\n"
+        f"Support Levels: {tech.support_levels} | Resistance Levels: {tech.resistance_levels}\n"
+        f"Rule Reasons: {'; '.join(signal.reasons)}"
+    )
+
+    messages = [
+        {"role": "system", "content": SYSTEM_GUARDRAILS},
+        {
+            "role": "user",
+            "content": (
+                "Based strictly on the factual market data below, write a clear, structured explanation for a retail trader:\n"
+                "1) What multiple indicators together are saying about trend, momentum, and volume.\n"
+                "2) Why the signal is " + signal.signal + " and what invalidates it (stop-loss logic).\n"
+                "3) Key risks to watch.\n\n"
+                + context
+            ),
+        },
+    ]
+
+    ai_text, err = _call_openai(messages, api_key_override=api_key_override)
+    if ai_text:
+        return {"text": ai_text, "used_openai": True, "note": "Generated by OpenAI using verified indicator data."}
+
+    # Deterministic structured fallback (clearly labeled)
+    fallback = (
+        f"**Multi-Indicator Synthesis ({signal.company_name} — {signal.signal})**\n\n"
+        f"- **Trend & Structure:** Overall technical posture is **{tech.trend}** ({tech.ema_alignment}). "
+        f"Price is currently {tech.vwap_state.lower()}.\n"
+        f"- **Momentum & Exhaustion:** RSI (14) is **{tech.rsi_value}** ({tech.rsi_condition}) while MACD indicates **{tech.macd_signal}** ({tech.momentum}).\n"
+        f"- **Volatility & Key Levels:** {tech.bollinger_state}. Nearest support: "
+        f"{', '.join(f'₹{s:,.2f}' for s in tech.support_levels) or 'N/A'}; nearest resistance: "
+        f"{', '.join(f'₹{r:,.2f}' for r in tech.resistance_levels) or 'N/A'}.\n"
+        f"- **Risk Plan:** Suggested entry zone `{signal.entry_zone}`, stop-loss at `₹{signal.stop_loss}`, "
+        f"and initial target `₹{signal.target_1}` (R:R `1:{signal.risk_reward_ratio}`). "
+        "Respect the stop-loss if price breaks key support/resistance against the thesis.\n\n"
+        f"_Note: Deterministic analytical summary shown ({err}). Configure `OPENAI_API_KEY` for conversational LLM commentary._"
+    )
+    return {"text": fallback, "used_openai": False, "note": err}
+
+
+# ---------------------------------------------------------------------------
+# 2. News Impact AI Synthesis
+# ---------------------------------------------------------------------------
+
+def synthesize_news_with_ai(
+    articles: list[dict[str, Any]],
+    topic: str,
+    api_key_override: str | None = None,
+) -> dict[str, Any]:
+    if not articles:
+        return {"text": "No articles available to synthesize.", "used_openai": False}
+
+    headlines_block = "\n".join(
+        f"- [{a['sentiment']}] {a['title']} (Source: {a['source']}, Date: {a['published_at']})"
+        for a in articles[:12]
+    )
+    messages = [
+        {"role": "system", "content": SYSTEM_GUARDRAILS},
+        {
+            "role": "user",
+            "content": (
+                f"Summarize the market/company impact of these REAL headlines about '{topic}'. "
+                "Do not invent any extra news. Group key positive drivers, risks/negatives, and overall sentiment takeaway:\n\n"
+                + headlines_block
+            ),
+        },
+    ]
+    ai_text, err = _call_openai(messages, api_key_override=api_key_override)
+    if ai_text:
+        return {"text": ai_text, "used_openai": True}
+
+    pos = sum(1 for a in articles if a["sentiment"] == "Positive")
+    neg = sum(1 for a in articles if a["sentiment"] == "Negative")
+    neu = sum(1 for a in articles if a["sentiment"] == "Neutral")
+    bias = "Constructive / Positive" if pos > neg else ("Cautious / Negative" if neg > pos else "Balanced / Mixed")
+    return {
+        "text": (
+            f"**Headline Sentiment Summary for `{topic}`:** {bias} "
+            f"({pos} Positive, {neg} Negative, {neu} Neutral across {len(articles)} verified headlines).\n\n"
+            f"_Configure `OPENAI_API_KEY` for deeper AI impact synthesis ({err})._"
+        ),
+        "used_openai": False,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 3. Trading Journal AI Mistake Review
+# ---------------------------------------------------------------------------
+
+def review_journal_with_ai(
+    analytics: dict[str, Any],
+    entries: list[dict[str, Any]],
+    api_key_override: str | None = None,
+) -> dict[str, Any]:
+    if not entries:
+        return {"text": "Record some trades in your journal first so TradeMind AI can review patterns.", "used_openai": False}
+
+    recent_lines = []
+    for e in entries[:20]:
+        recent_lines.append(
+            f"- {e['trade_date']} | {e['symbol']} ({e['side']}) | Qty {e['quantity']} | "
+            f"Entry ₹{e['entry_price']} -> Exit {e['exit_price']} | SL {e['stop_loss']} | "
+            f"Target {e['target_price']} | PnL ₹{e['pnl']} ({e['pnl_pct']}%) | Strategy: {e.get('strategy','')} | Notes: {e.get('notes','')}"
+        )
+
+    summary_block = (
+        f"Total Trades: {analytics['total_trades']} (Closed: {analytics['closed_trades']}, Open: {analytics['open_trades']})\n"
+        f"Win Rate: {analytics['win_rate_pct']}% | Total PnL: ₹{analytics['total_pnl']} | Avg PnL: ₹{analytics['avg_pnl']}\n"
+        f"Avg Win: ₹{analytics['avg_win']} | Avg Loss: ₹{analytics['avg_loss']} | Profit Factor: {analytics['profit_factor']}\n"
+        f"Trades logged without Stop-Loss: {analytics['trades_without_sl']}\n\nTrades:\n" + "\n".join(recent_lines)
+    )
+
+    messages = [
+        {"role": "system", "content": SYSTEM_GUARDRAILS},
+        {
+            "role": "user",
+            "content": (
+                "Analyze this trader's real trading journal. Identify recurring behavioral or risk mistakes "
+                "(such as missing stop-losses, cutting winners smaller than losers, over-sizing, or strategy inconsistency) "
+                "and suggest 3 concrete, actionable improvements:\n\n" + summary_block
+            ),
+        },
+    ]
+    ai_text, err = _call_openai(messages, api_key_override=api_key_override)
+    if ai_text:
+        return {"text": ai_text, "used_openai": True}
+
+    findings = []
+    if analytics["trades_without_sl"] > 0:
+        findings.append(f"- **Missing Stop-Loss Discipline:** {analytics['trades_without_sl']} trade(s) were logged without a stop-loss level.")
+    if analytics["avg_loss"] != 0 and abs(analytics["avg_loss"]) > abs(analytics["avg_win"]) and analytics["closed_trades"] > 0:
+        findings.append(
+            f"- **Asymmetric Loss Sizing:** Average loss (₹{abs(analytics['avg_loss']):,.2f}) is larger than average win (₹{analytics['avg_win']:,.2f}). "
+            "Aim for >= 1:1.5 reward-to-risk or tighten losers earlier."
+        )
+    if analytics["win_rate_pct"] < 45 and analytics["closed_trades"] >= 3:
+        findings.append(f"- **Low Win Rate ({analytics['win_rate_pct']}%):** Review entry confirmation filters (trend + volume) before taking trades.")
+    if not findings:
+        findings.append("- **Solid Baseline Discipline:** Continue logging entry rationale, stop-loss, and exit notes consistently.")
+
+    return {
+        "text": "**Rule-Based Journal Review:**\n\n" + "\n".join(findings) + f"\n\n_OpenAI note: {err}_",
+        "used_openai": False,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 4. Natural-Language AI Trading Assistant
+# ---------------------------------------------------------------------------
+
+def _extract_mentioned_symbols(query: str) -> list[str]:
+    """Identify Indian stocks or indices mentioned in a natural-language question."""
+    q_lower = query.lower()
+    found: list[str] = []
+
+    if "nifty 50" in q_lower or re.search(r"\bnifty\b", q_lower):
+        if "bank nifty" in q_lower or "banknifty" in q_lower:
+            found.append("^NSEBANK")
+        if re.search(r"\bnifty\b", q_lower) and "^NSEI" not in found:
+            found.append("^NSEI")
+    if "bank nifty" in q_lower or "banknifty" in q_lower:
+        if "^NSEBANK" not in found:
+            found.append("^NSEBANK")
+    if "sensex" in q_lower:
+        found.append("^BSESN")
+
+    # Match against curated universe company names & base tickers
+    for sym, (comp_name, _) in INDIAN_STOCKS_UNIVERSE.items():
+        base = sym.replace(".NS", "").lower()
+        # Match ticker or significant company word (e.g. reliance, infosys, tcs, hdfc)
+        first_word = comp_name.lower().split()[0]
+        if (
+            re.search(rf"\b{re.escape(base)}\b", q_lower)
+            or (len(first_word) >= 3 and re.search(rf"\b{re.escape(first_word)}\b", q_lower))
+            or comp_name.lower() in q_lower
+        ):
+            if sym not in found:
+                found.append(sym)
+
+    # Specific common aliases
+    aliases = {
+        "hdfc bank": "HDFCBANK.NS",
+        "icici bank": "ICICIBANK.NS",
+        "state bank": "SBIN.NS",
+        "sbi": "SBIN.NS",
+        "zomato": "ETERNAL.NS",
+        "eternal": "ETERNAL.NS",
+        "bharti airtel": "BHARTIARTL.NS",
+        "l&t": "LT.NS",
+        "larsen": "LT.NS",
+        "sun pharma": "SUNPHARMA.NS",
+        "bajaj finance": "BAJFINANCE.NS",
+    }
+    for alias, sym in aliases.items():
+        if alias in q_lower and sym not in found:
+            found.append(sym)
+
+    return found[:3]
+
+
+def _build_assistant_context(user_query: str, demo_mode: bool = False) -> tuple[str, list[str]]:
+    """
+    Gather live/delayed factual market data, technical indicators, screener hits,
+    and portfolio state relevant to the user's question.
+    """
+    q_lower = user_query.lower()
+    facts: list[str] = []
+    sources_used: list[str] = []
+
+    mkt_status = get_market_status()
+    facts.append(f"NSE/BSE Market Status: {mkt_status['status']} ({mkt_status['reason']}) at {mkt_status['ist_now']}")
+
+    symbols = _extract_mentioned_symbols(user_query)
+
+    # Market trend / today's movement / index queries
+    if any(k in q_lower for k in ["nifty", "sensex", "bank nifty", "market", "today", "trend", "breadth"]):
+        idx_res = get_indices_overview(demo_mode=demo_mode)
+        for name, item in idx_res["indices"].items():
+            if item.get("price") is not None:
+                facts.append(
+                    f"Index {name} ({item['symbol']}): {item['price']} ({item['change']:+}, {item['change_pct']:+}%) | "
+                    f"Timestamp: {item['data_timestamp']} | Source: {item['source']}"
+                )
+        movers = get_market_movers(demo_mode=demo_mode)
+        if not movers.get("error"):
+            facts.append(
+                f"NIFTY Sample Breadth: Advances={movers['advances']}, Declines={movers['declines']}, "
+                f"Overall Breadth Trend={movers['market_trend']} (Avg Chg: {movers['avg_change_pct']}%)"
+            )
+            if not movers["top_gainers"].empty:
+                gainers_str = ", ".join(
+                    f"{r['Symbol']} ({r['Change (%)']:+}%)" for _, r in movers["top_gainers"].head(3).iterrows()
+                )
+                losers_str = ", ".join(
+                    f"{r['Symbol']} ({r['Change (%)']:+}%)" for _, r in movers["top_losers"].head(3).iterrows()
+                )
+                facts.append(f"Top Gainers: {gainers_str} | Top Losers: {losers_str}")
+            sources_used.append(movers["source"])
+
+    # Stock-specific technical & signal analysis (including comparisons like "Compare TCS and Infosys")
+    for sym in symbols:
+        quote = get_stock_quote_and_info(sym, demo_mode=demo_mode)
+        hist = get_stock_history(sym, timeframe="6 Months", demo_mode=demo_mode)
+        df = hist.get("df")
+        if quote.get("latest_price") is not None and df is not None and not df.empty:
+            tech = analyze_technicals(df)
+            sig = generate_signal(df, sym, quote["company_name"], timeframe="6 Months Daily")
+            facts.append(
+                f"Stock {quote['company_name']} ({sym}): Price=₹{quote['latest_price']} ({quote['change_pct']:+}%), "
+                f"52W High=₹{quote.get('week_52_high')}, 52W Low=₹{quote.get('week_52_low')}, "
+                f"Volume={quote.get('volume')}, Timestamp={quote.get('data_timestamp')}, Source={quote.get('source')}\n"
+                f"  Technicals: Trend={tech.trend}, RSI(14)={tech.rsi_value} ({tech.rsi_condition}), "
+                f"MACD={tech.macd_signal}, EMA20=₹{tech.metrics.get('ema_20')}, EMA50=₹{tech.metrics.get('ema_50')}, "
+                f"VWAP=₹{tech.metrics.get('vwap')}, Support={tech.support_levels}, Resistance={tech.resistance_levels}\n"
+                f"  Rule Signal: {sig.signal} (Conf {sig.confidence_score}%), Entry={sig.entry_zone}, SL=₹{sig.stop_loss}, T1=₹{sig.target_1}"
+            )
+            sources_used.append(quote.get("source", ""))
+
+    # Bullish screener query
+    if any(k in q_lower for k in ["bullish", "oversold", "overbought", "screener", "which stocks"]):
+        scr = fetch_screener_universe(demo_mode=demo_mode)
+        scr_df = scr.get("df")
+        if scr_df is not None and not scr_df.empty:
+            bullish_df = filter_screener_df(
+                scr_df,
+                ["Price above EMA 50", "Positive price momentum"],
+                match_all=True,
+            ).sort_values("1D Change (%)", ascending=False).head(6)
+            if not bullish_df.empty:
+                picks = ", ".join(
+                    f"{r['Symbol']} (₹{r['Price (₹)']}, 1D {r['1D Change (%)']:+}%, RSI {r['RSI (14)']})"
+                    for _, r in bullish_df.iterrows()
+                )
+                facts.append(f"Screener Matches (Above EMA 50 & Positive Momentum as of {scr['data_timestamp']}): {picks}")
+            oversold_df = filter_screener_df(scr_df, ["RSI below 30 (Oversold)"], match_all=True).head(5)
+            if not oversold_df.empty:
+                ov = ", ".join(f"{r['Symbol']} (RSI {r['RSI (14)']})" for _, r in oversold_df.iterrows())
+                facts.append(f"Oversold Stocks (RSI < 30): {ov}")
+
+    # Portfolio query
+    if "portfolio" in q_lower or "holdings" in q_lower:
+        port = evaluate_portfolio(demo_mode=demo_mode)
+        if not port["holdings_df"].empty:
+            facts.append(
+                f"User Portfolio Summary: Invested=₹{port['total_invested']:,.2f}, "
+                f"Current=₹{port['total_current_value']:,.2f}, Unrealized PnL=₹{port['total_unrealized_pnl']:,.2f} ({port['total_return_pct']}%)"
+            )
+        else:
+            facts.append("User Portfolio is currently empty.")
+
+    return "\n\n".join(facts), sorted(set(s for s in sources_used if s))
+
+
+def answer_trading_assistant(
+    user_query: str,
+    chat_history: list[dict[str, str]],
+    demo_mode: bool = False,
+    api_key_override: str | None = None,
+) -> dict[str, Any]:
+    """
+    Respond to natural-language trading questions using real market context and conversation memory.
+    """
+    context_text, sources = _build_assistant_context(user_query, demo_mode=demo_mode)
+
+    messages: list[dict[str, str]] = [
+        {"role": "system", "content": SYSTEM_GUARDRAILS},
+    ]
+    # Include recent conversation memory (last 8 messages)
+    for msg in chat_history[-8:]:
+        if msg["role"] in ("user", "assistant"):
+            messages.append({"role": msg["role"], "content": msg["content"]})
+
+    augmented_user_prompt = (
+        f"User Question: {user_query}\n\n"
+        f"--- VERIFIED MARKET & PORTFOLIO CONTEXT ---\n{context_text}\n"
+        "--- END CONTEXT ---\n"
+        "Answer accurately, clearly, and concisely using the verified context above. "
+        "Include a brief educational disclaimer if discussing buy/sell levels."
+    )
+    messages.append({"role": "user", "content": augmented_user_prompt})
+
+    ai_text, err = _call_openai(messages, api_key_override=api_key_override)
+    if ai_text:
+        return {
+            "reply": ai_text,
+            "used_openai": True,
+            "sources": sources,
+            "context_preview": context_text,
+        }
+
+    # Intelligent grounded fallback if OpenAI is not configured
+    q_lower = user_query.lower()
+    if "explain rsi" in q_lower:
+        edu = (
+            "**RSI (Relative Strength Index)** measures the speed and magnitude of recent price gains vs losses on a 0–100 scale:\n"
+            "- **Above 70 (Overbought):** Price has risen rapidly; a pullback or pause becomes more likely.\n"
+            "- **Below 30 (Oversold):** Selling has been intense; a technical bounce may occur if support holds.\n"
+            "- **45–55 (Neutral) / 55–70 (Healthy Bullish):** Shows steady buyer control without extreme stretch.\n\n"
+        )
+    elif "risk" in q_lower:
+        edu = (
+            "**Position Sizing Formula:** `Quantity = (Capital × Risk%) / |Entry Price − Stop-Loss Price|`.\n"
+            "For example, with ₹5,000 capital and 1% risk (₹50 max loss), if entry is ₹250 and stop-loss is ₹245 (₹5 risk/share), "
+            "you can buy `₹50 / ₹5 = 10 shares` (position value ₹2,500). Use the **Risk Manager** tab for exact NSE charges & lot checks.\n\n"
+        )
+    else:
+        edu = ""
+
+    fallback_reply = (
+        f"{edu}**Grounded Market Context Retrieved:**\n\n{context_text}\n\n"
+        f"_Note: Showing verified data directly because OpenAI is unavailable ({err}). "
+        "Add `OPENAI_API_KEY` in `.env` or Settings for conversational AI synthesis._"
+    )
+    return {
+        "reply": fallback_reply,
+        "used_openai": False,
+        "sources": sources,
+        "context_preview": context_text,
+    }
